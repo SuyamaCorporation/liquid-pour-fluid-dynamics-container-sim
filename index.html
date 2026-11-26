@@ -1,0 +1,378 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>液体注ぎ流体シミュレーション SPH パーティクル</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  body { background: #05080f; color: #c0d4e8; }
+  canvas { display: block; border: 2px solid #1a3050; border-radius: 4px; cursor: crosshair; }
+  input[type=range] {
+    -webkit-appearance: none; height: 5px; border-radius: 2px;
+    background: #152030; outline: none; cursor: pointer; width: 100%;
+  }
+  input[type=range]::-webkit-slider-thumb {
+    -webkit-appearance: none; width: 15px; height: 15px; border-radius: 50%;
+    background: #44aaff; border: 2px solid #aaddff;
+  }
+  .ctrl-label { font-size: 0.8rem; color: #7799bb; }
+  .ctrl-val { font-size: 0.8rem; color: #44ccff; font-family: monospace; }
+  .btn { padding: 7px 16px; border-radius: 6px; font-size: 0.85rem; font-weight: bold; cursor: pointer; border: 1px solid; }
+  .btn-pour { background: #0a2040; border-color: #2266aa; color: #44aaff; }
+  .btn-pour:hover, .btn-pour.active { background: #1a3a60; border-color: #44aaff; }
+  .btn-clear { background: #0a0a1a; border-color: #333; color: #666; }
+  .btn-clear:hover { background: #111; }
+</style>
+</head>
+<body class="min-h-screen flex flex-col items-center p-4">
+<h1 class="text-2xl font-bold mb-1 text-cyan-300">💧 液体流体シミュレーション（SPH風）</h1>
+<p class="text-gray-500 text-sm mb-4">「注ぐ」ボタンで液体を追加 / Canvasクリックで障害物配置</p>
+
+<div class="flex flex-col lg:flex-row gap-4 items-start w-full max-w-4xl">
+  <div>
+    <canvas id="canvas" width="600" height="500" style="max-width:min(600px,100vw - 32px);height:auto" aria-label="液体流体シミュレーション Canvas"></canvas>
+    <div class="text-xs text-gray-600 mt-1">パーティクル数: <span id="particleCount">0</span> / 500</div>
+  </div>
+
+  <div class="flex-1 min-w-52 space-y-3">
+    <div class="flex gap-2">
+      <button class="btn btn-pour" id="pourBtn" aria-label="液体を注ぐ">💧 注ぐ</button>
+      <button class="btn btn-clear" id="clearBtn" aria-label="全てクリア">🗑 クリア</button>
+    </div>
+
+    <div class="bg-gray-950 rounded-lg p-3 space-y-3">
+      <div>
+        <div class="flex justify-between mb-1">
+          <span class="ctrl-label">重力</span>
+          <span class="ctrl-val" id="gravityVal">0.50</span>
+        </div>
+        <input type="range" id="gravitySlider" min="0.1" max="2.0" value="0.5" step="0.05" aria-label="重力">
+      </div>
+      <div>
+        <div class="flex justify-between mb-1">
+          <span class="ctrl-label">粘性</span>
+          <span class="ctrl-val" id="viscosityVal">2.0</span>
+        </div>
+        <input type="range" id="viscositySlider" min="0" max="5" value="2" step="0.1" aria-label="粘性">
+      </div>
+      <div>
+        <div class="flex justify-between mb-1">
+          <span class="ctrl-label">表面張力</span>
+          <span class="ctrl-val" id="tensionVal">2.0</span>
+        </div>
+        <input type="range" id="tensionSlider" min="0" max="5" value="2" step="0.1" aria-label="表面張力">
+      </div>
+    </div>
+
+    <div class="bg-gray-950 rounded-lg p-3 text-xs text-gray-500 leading-relaxed">
+      <p class="font-bold text-gray-400 mb-1">操作方法</p>
+      <p>• 「注ぐ」ボタンを押し続けると液体が追加されます</p>
+      <p class="mt-1">• Canvasをクリック / ドラッグで固定障害物（灰色ブロック）を配置</p>
+      <p class="mt-1">• 液体色は密度で青〜水色に変化</p>
+      <p class="mt-1">• 最大500パーティクル</p>
+    </div>
+  </div>
+</div>
+
+<script>
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+const W = 600, H = 500;
+const MAX_PARTICLES = 500;
+
+// SPH parameters
+const H_RADIUS = 20;      // smoothing radius
+const H2 = H_RADIUS * H_RADIUS;
+const REST_DENSITY = 1.0;
+const GAS_CONST = 200.0;
+const RESTITUTION = 0.4;
+const PARTICLE_R = 5;
+
+let gravity = 0.5;
+let viscosity = 2.0;
+let tension = 2.0;
+
+const particles = [];
+const obstacles = []; // { x, y, w, h }
+
+// Grid for neighbor search
+const CELL_SIZE = H_RADIUS;
+let grid = {};
+
+function gridKey(gx, gy) { return gx + ',' + gy; }
+
+function buildGrid() {
+  grid = {};
+  for (let i = 0; i < particles.length; i++) {
+    const p = particles[i];
+    const gx = Math.floor(p.x / CELL_SIZE);
+    const gy = Math.floor(p.y / CELL_SIZE);
+    const key = gridKey(gx, gy);
+    if (!grid[key]) grid[key] = [];
+    grid[key].push(i);
+  }
+}
+
+function getNeighbors(px, py) {
+  const gx = Math.floor(px / CELL_SIZE);
+  const gy = Math.floor(py / CELL_SIZE);
+  const result = [];
+  for (let dx = -2; dx <= 2; dx++) {
+    for (let dy = -2; dy <= 2; dy++) {
+      const key = gridKey(gx + dx, gy + dy);
+      if (grid[key]) result.push(...grid[key]);
+    }
+  }
+  return result;
+}
+
+// Poly6 kernel
+function W_poly6(r2) {
+  if (r2 > H2) return 0;
+  const t = H2 - r2;
+  return (315 / (64 * Math.PI * Math.pow(H_RADIUS, 9))) * t * t * t;
+}
+
+// Spiky gradient kernel
+function W_spiky_grad(r) {
+  if (r > H_RADIUS || r < 0.001) return 0;
+  const t = H_RADIUS - r;
+  return -(45 / (Math.PI * Math.pow(H_RADIUS, 6))) * t * t;
+}
+
+// Viscosity laplacian
+function W_visc_lap(r) {
+  if (r > H_RADIUS) return 0;
+  return (45 / (Math.PI * Math.pow(H_RADIUS, 6))) * (H_RADIUS - r);
+}
+
+function computeDensityPressure() {
+  buildGrid();
+  for (const p of particles) {
+    p.density = 0;
+    const neighbors = getNeighbors(p.x, p.y);
+    for (const j of neighbors) {
+      const q = particles[j];
+      const dx = q.x - p.x, dy = q.y - p.y;
+      const r2 = dx*dx + dy*dy;
+      p.density += W_poly6(r2);
+    }
+    p.density = Math.max(REST_DENSITY, p.density);
+    p.pressure = GAS_CONST * (p.density - REST_DENSITY);
+  }
+}
+
+function computeForces() {
+  for (const p of particles) {
+    let fx = 0, fy = gravity * p.density;
+    const neighbors = getNeighbors(p.x, p.y);
+
+    for (const j of neighbors) {
+      const q = particles[j];
+      if (q === p) continue;
+      const dx = q.x - p.x, dy = q.y - p.y;
+      const r2 = dx*dx + dy*dy;
+      if (r2 > H2 || r2 < 0.0001) continue;
+      const r = Math.sqrt(r2);
+
+      // Pressure force
+      if (r > 0.001) {
+        const pForce = -((p.pressure + q.pressure) / (2 * q.density)) * W_spiky_grad(r);
+        fx += pForce * dx / r;
+        fy += pForce * dy / r;
+      }
+
+      // Viscosity
+      const vLap = viscosity * W_visc_lap(r) / q.density;
+      fx += vLap * (q.vx - p.vx);
+      fy += vLap * (q.vy - p.vy);
+
+      // Surface tension (cohesion)
+      if (tension > 0) {
+        const tForce = tension * W_poly6(r2) * 0.5;
+        fx += tForce * dx;
+        fy += tForce * dy;
+      }
+    }
+
+    p.ax = fx / p.density;
+    p.ay = fy / p.density;
+  }
+}
+
+function integrate() {
+  const DT = 0.016;
+  for (const p of particles) {
+    p.vx += p.ax * DT;
+    p.vy += p.ay * DT;
+
+    // Clamp velocity
+    const speed = Math.sqrt(p.vx*p.vx + p.vy*p.vy);
+    if (speed > 15) { p.vx *= 15/speed; p.vy *= 15/speed; }
+
+    p.x += p.vx * DT * 60;
+    p.y += p.vy * DT * 60;
+
+    // Boundary
+    if (p.x < PARTICLE_R) { p.x = PARTICLE_R; p.vx *= -RESTITUTION; }
+    if (p.x > W - PARTICLE_R) { p.x = W - PARTICLE_R; p.vx *= -RESTITUTION; }
+    if (p.y < PARTICLE_R) { p.y = PARTICLE_R; p.vy *= -RESTITUTION; }
+    if (p.y > H - PARTICLE_R) { p.y = H - PARTICLE_R; p.vy *= -RESTITUTION; }
+
+    // Obstacle collision
+    for (const obs of obstacles) {
+      if (p.x + PARTICLE_R > obs.x && p.x - PARTICLE_R < obs.x + obs.w &&
+          p.y + PARTICLE_R > obs.y && p.y - PARTICLE_R < obs.y + obs.h) {
+        // Resolve overlap
+        const overlapL = p.x + PARTICLE_R - obs.x;
+        const overlapR = obs.x + obs.w - (p.x - PARTICLE_R);
+        const overlapT = p.y + PARTICLE_R - obs.y;
+        const overlapB = obs.y + obs.h - (p.y - PARTICLE_R);
+        const minO = Math.min(overlapL, overlapR, overlapT, overlapB);
+        if (minO === overlapL) { p.x = obs.x - PARTICLE_R; p.vx *= -RESTITUTION; }
+        else if (minO === overlapR) { p.x = obs.x + obs.w + PARTICLE_R; p.vx *= -RESTITUTION; }
+        else if (minO === overlapT) { p.y = obs.y - PARTICLE_R; p.vy *= -RESTITUTION; }
+        else { p.y = obs.y + obs.h + PARTICLE_R; p.vy *= -RESTITUTION; }
+      }
+    }
+  }
+}
+
+function densityToColor(density) {
+  const t = Math.min(1, (density - REST_DENSITY) / (REST_DENSITY * 3));
+  const r = Math.round(10 + t * 30);
+  const g = Math.round(80 + t * 100);
+  const b = Math.round(200 + t * 55);
+  return `rgb(${r},${g},${b})`;
+}
+
+function render() {
+  ctx.fillStyle = '#05080f';
+  ctx.fillRect(0, 0, W, H);
+
+  // Obstacles
+  for (const obs of obstacles) {
+    ctx.fillStyle = '#334455';
+    ctx.strokeStyle = '#556677';
+    ctx.lineWidth = 1;
+    ctx.fillRect(obs.x, obs.y, obs.w, obs.h);
+    ctx.strokeRect(obs.x, obs.y, obs.w, obs.h);
+  }
+
+  // Particles
+  for (const p of particles) {
+    const color = densityToColor(p.density || REST_DENSITY);
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, PARTICLE_R, 0, Math.PI * 2);
+    ctx.fillStyle = color;
+    ctx.globalAlpha = 0.85;
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+
+  // Count
+  document.getElementById('particleCount').textContent = particles.length;
+}
+
+let isPourring = false;
+let pourInterval = null;
+
+function pourParticles() {
+  if (particles.length >= MAX_PARTICLES) return;
+  const count = Math.min(5, MAX_PARTICLES - particles.length);
+  for (let i = 0; i < count; i++) {
+    particles.push({
+      x: W/2 + (Math.random() - 0.5) * 40,
+      y: 20 + Math.random() * 20,
+      vx: (Math.random() - 0.5) * 2,
+      vy: 1 + Math.random(),
+      density: REST_DENSITY,
+      pressure: 0,
+      ax: 0, ay: 0,
+    });
+  }
+}
+
+function loop() {
+  if (isPourring) pourParticles();
+  if (particles.length > 0) {
+    computeDensityPressure();
+    computeForces();
+    integrate();
+  }
+  render();
+  requestAnimationFrame(loop);
+}
+
+// Pour button
+const pourBtn = document.getElementById('pourBtn');
+pourBtn.addEventListener('mousedown', () => { isPourring = true; pourBtn.classList.add('active'); });
+pourBtn.addEventListener('mouseup', () => { isPourring = false; pourBtn.classList.remove('active'); });
+pourBtn.addEventListener('mouseleave', () => { isPourring = false; pourBtn.classList.remove('active'); });
+pourBtn.addEventListener('touchstart', e => { e.preventDefault(); isPourring = true; pourBtn.classList.add('active'); });
+pourBtn.addEventListener('touchend', () => { isPourring = false; pourBtn.classList.remove('active'); });
+
+document.getElementById('clearBtn').addEventListener('click', () => {
+  particles.length = 0;
+  obstacles.length = 0;
+});
+
+// Obstacle placement
+let isDrawingObs = false;
+let obsStart = null;
+
+function getCanvasPos(e) {
+  const rect = canvas.getBoundingClientRect();
+  const scaleX = W / rect.width;
+  const scaleY = H / rect.height;
+  const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+  const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+  return { x: (clientX - rect.left) * scaleX, y: (clientY - rect.top) * scaleY };
+}
+
+canvas.addEventListener('mousedown', e => {
+  const pos = getCanvasPos(e);
+  isDrawingObs = true;
+  obsStart = pos;
+});
+canvas.addEventListener('mouseup', e => {
+  if (!isDrawingObs || !obsStart) return;
+  const pos = getCanvasPos(e);
+  const obsW = Math.abs(pos.x - obsStart.x);
+  const obsH = Math.abs(pos.y - obsStart.y);
+  if (obsW > 10 && obsH > 10) {
+    obstacles.push({
+      x: Math.min(pos.x, obsStart.x),
+      y: Math.min(pos.y, obsStart.y),
+      w: obsW, h: obsH,
+    });
+  }
+  isDrawingObs = false;
+  obsStart = null;
+});
+canvas.addEventListener('mousemove', e => {
+  if (isDrawingObs && obsStart) {
+    const pos = getCanvasPos(e);
+    // Preview (will be drawn in render on next frame)
+  }
+});
+
+// Sliders
+document.getElementById('gravitySlider').addEventListener('input', function() {
+  gravity = parseFloat(this.value);
+  document.getElementById('gravityVal').textContent = gravity.toFixed(2);
+});
+document.getElementById('viscositySlider').addEventListener('input', function() {
+  viscosity = parseFloat(this.value);
+  document.getElementById('viscosityVal').textContent = viscosity.toFixed(1);
+});
+document.getElementById('tensionSlider').addEventListener('input', function() {
+  tension = parseFloat(this.value);
+  document.getElementById('tensionVal').textContent = tension.toFixed(1);
+});
+
+loop();
+</script>
+</body>
+</html>
